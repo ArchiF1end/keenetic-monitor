@@ -1,0 +1,44 @@
+name: Keenetic Price Monitor
+
+on:
+  schedule:
+    - cron: '0 6,8,10,12,14,16,18,20,22,0,2,4 * * *'
+  workflow_dispatch:
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium --with-deps
+
+      - name: Run price monitor
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PRICE_THRESHOLD: "12500"
+          ENABLED_STORES: "DNS,Ситилинк,Wildberries,Ozon,Яндекс Маркет"
+          HISTORY_FILE: "price_history.json"
+          OUTPUT_FILE: "last_result.json"
+        run: python monitor.py
+
+      - name: Upload last result
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: last-result
+          path: last_result.json
+          retention-days: 7
