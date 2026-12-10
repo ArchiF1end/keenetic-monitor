@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Монитор цен Keenetic/Netcraze Hopper для GitHub Actions.
-Headless-режим, секреты из env, сводка в Telegram на каждом запуске.
+Расширенные уведомления с детальной информацией.
 """
 
 import json
@@ -29,11 +29,51 @@ class PriceOffer:
     product_name: str
     price: float
     url: str = ""
+    in_stock: bool = True
     checked_at: str = field(default_factory=lambda: datetime.now(MSK).isoformat())
 
     @property
     def key(self) -> str:
         return hashlib.md5(f"{self.store}|{self.product_name}|{self.url}".encode()).hexdigest()
+
+
+class PriceHistory:
+    def __init__(self, filepath: str):
+        self.filepath = Path(filepath)
+        self.data: dict[str, list[dict]] = self._load()
+
+    def _load(self) -> dict:
+        if self.filepath.exists():
+            with open(self.filepath, "r", encoding="utf-8") as f:
+                return json.load(f)
+        return {}
+
+    def save(self):
+        with open(self.filepath, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, ensure_ascii=False, indent=2)
+
+    def add(self, offer: PriceOffer):
+        key = offer.key
+        self.data.setdefault(key, []).append(asdict(offer))
+        self.data[key] = self.data[key][-50:]
+
+    def get_last_price(self, offer: PriceOffer) -> Optional[float]:
+        rec = self.data.get(offer.key, [])
+        return rec[-1]["price"] if rec else None
+
+    def get_price_trend(self, offer: PriceOffer) -> str:
+        """Возвращает тренд цены: ↑ рост, ↓ падение, → стабильно."""
+        rec = self.data.get(offer.key, [])
+        if len(rec) < 2:
+            return "🆕"
+        last = rec[-2].get("price", 0)
+        current = offer.price
+        if current < last:
+            return "📉"
+        elif current > last:
+            return "📈"
+        else:
+            return "➡️"
 
 
 class TelegramNotifier:
@@ -64,8 +104,9 @@ def is_hopper(name: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Парсеры (headless-совместимые)
+# Парсеры
 # ---------------------------------------------------------------------------
+
 async def parse_dns(page: Page, query: str) -> list[PriceOffer]:
     offers = []
     try:
@@ -74,7 +115,7 @@ async def parse_dns(page: Page, query: str) -> list[PriceOffer]:
         await page.wait_for_timeout(4000)
         content = await page.content()
         if "403" in content and "Forbidden" in content:
-            log.warning("DNS: 403 (антибот по IP)"); return offers
+            log.warning("DNS: 403 (антибот)"); return offers
         items = await page.evaluate("""() => {
             const out = [];
             document.querySelectorAll('a[href*="/product/"]').forEach(a => {
@@ -112,7 +153,7 @@ async def parse_citilink(page: Page, query: str) -> list[PriceOffer]:
         try:
             await page.wait_for_selector('span[data-meta-price]', timeout=15000)
         except Exception:
-            log.warning("Ситилинк: не дождался span[data-meta-price] (возможно антибот по IP)"); return offers
+            log.warning("Ситилинк: не дождался span[data-meta-price]"); return offers
         await page.wait_for_timeout(3000)
         items = await page.evaluate("""() => {
             const out = [], seen = new Set();
@@ -151,7 +192,7 @@ async def parse_wildberries(page: Page, query: str) -> list[PriceOffer]:
         await page.wait_for_timeout(4000)
         items = await page.evaluate("""() => {
             const out = [], seen = new Set();
-            document.querySelectorAll('img[src*="basket-"], img[src*="wbbasket"], img[src*="geobasket"]').forEach(img => {
+            document.querySelectorAll('img[src*="basket-"], img[src*="wbbasket"]').forEach(img => {
                 const src = img.getAttribute('src') || '';
                 const idMatch = src.match(/\\/part(\\d+)\\//);
                 if (!idMatch) return;
@@ -198,7 +239,7 @@ async def parse_ozon(page: Page, query: str) -> list[PriceOffer]:
         await page.wait_for_timeout(3000)
         content = await page.content()
         if "нет соединения" in content or "fab_chlg" in content:
-            log.warning("Ozon: антибот (fab_chlg)"); return offers
+            log.warning("Ozon: антибот"); return offers
         items = await page.evaluate("""() => {
             const out = [];
             document.querySelectorAll('a[href*="/product/"]').forEach(a => {
@@ -284,40 +325,37 @@ async def run_monitor():
     threshold = int(os.environ.get("PRICE_THRESHOLD", "12500"))
     enabled = os.environ.get("ENABLED_STORES", "DNS,Ситилинк,Wildberries,Ozon,Яндекс Маркет").split(",")
     output_file = os.environ.get("OUTPUT_FILE", "last_result.json")
+    history_file = os.environ.get("HISTORY_FILE", "price_history.json")
 
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
 
     if not bot_token or not chat_id:
-        log.error("✗ TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID не заданы в Secrets")
+        log.error("✗ TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID не заданы")
         return
 
     notifier = TelegramNotifier(bot_token, chat_id)
+    history = PriceHistory(history_file)
 
-    log.info("=== Начало мониторинга (GitHub Actions) ===")
-    log.info(f"Порог: {threshold} ₽, Магазины: {enabled}")
-
+    log.info("=== Начало мониторинга ===")
     start = time.time()
     all_offers: list[PriceOffer] = []
     seen: set[str] = set()
     store_counts: dict[str, int] = {s: 0 for s in enabled}
+    store_errors: dict[str, str] = {}
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-setuid-sandbox"],
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
         )
         context = await browser.new_context(
             viewport={"width": 1920, "height": 1080},
             locale="ru-RU",
             timezone_id="Europe/Moscow",
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
         )
         await context.add_init_script("""
             Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-            Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
-            Object.defineProperty(navigator, 'languages', {get: () => ['ru-RU', 'ru', 'en-US', 'en']});
-            window.chrome = {runtime: {}};
         """)
 
         pages = {name: await context.new_page() for name in enabled if name in PARSERS}
@@ -329,10 +367,9 @@ async def run_monitor():
                 try:
                     store_offers.extend(await parser(pages[name], query))
                 except Exception as e:
-                    log.error("%s ошибка на '%s': %s", name, query, e)
+                    store_errors[name] = str(e)[:100]
                 await asyncio.sleep(0.5)
             store_counts[name] = len(store_offers)
-            log.info("✓ %s — %d офферов", name, len(store_offers))
             return store_offers
 
         results = await asyncio.gather(*[process(n) for n in pages], return_exceptions=True)
@@ -343,6 +380,7 @@ async def run_monitor():
                     if o.key not in seen:
                         seen.add(o.key)
                         all_offers.append(o)
+                        history.add(o)
             elif isinstance(r, Exception):
                 log.error("Исключение: %s", r)
 
@@ -355,34 +393,76 @@ async def run_monitor():
     below = [o for o in all_offers if o.price <= threshold]
     log.info(f"=== Завершено за {elapsed:.1f} сек. Всего {len(all_offers)}, ниже порога {len(below)} ===")
 
-    # Артефакт-отчёт
+    # Артефакт
     result = {
         "timestamp": datetime.now(MSK).isoformat(),
         "elapsed_sec": round(elapsed, 1),
         "total_offers": len(all_offers),
         "threshold": threshold,
         "store_counts": store_counts,
+        "store_errors": store_errors,
         "offers_below_threshold": [
             {"store": o.store, "name": o.product_name, "price": o.price, "url": o.url}
             for o in sorted(below, key=lambda x: x.price)
         ],
+        "top_cheapest": [
+            {"store": o.store, "name": o.product_name, "price": o.price, "url": o.url, "trend": history.get_price_trend(o)}
+            for o in sorted(all_offers, key=lambda x: x.price)[:5]
+        ],
     }
     Path(output_file).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Сводка в Telegram — ВСЕГДА, чтобы видеть что бот жив
-    lines = [f"📊 <b>Мониторинг Keenetic Hopper</b>",
-             f"🕐 {datetime.now(MSK).strftime('%d.%m %H:%M МСК')} | ⏱ {elapsed:.0f} сек",
-             f"💰 Порог: {threshold} ₽ | Всего офферов: {len(all_offers)}", ""]
+    # Расширенная сводка в Telegram
+    lines = [
+        f"📊 <b>Мониторинг Keenetic Hopper</b>",
+        f"🕐 {datetime.now(MSK).strftime('%d.%m %H:%M МСК')} | ⏱ {elapsed:.0f} сек",
+        f"💰 Порог: {threshold} ₽",
+        f"📦 Всего офферов: {len(all_offers)}",
+        ""
+    ]
+
+    # Статус магазинов
+    lines.append("<b>🏪 Магазины:</b>")
     for s, c in store_counts.items():
-        mark = "✅" if c > 0 else "⛔"
-        lines.append(f"{mark} {s}: {c}")
+        if s in store_errors:
+            emoji = "⛔"
+            detail = f" <i>ошибка</i>"
+        elif c == 0:
+            emoji = "⚠️"
+            detail = f" <i>0 карточек (антибот?)</i>"
+        else:
+            emoji = "✅"
+            detail = f" {c} офферов"
+        lines.append(f"{emoji} {s}:{detail}")
+
     lines.append("")
+
+    # Топ-5 самых дешёвых
+    if all_offers:
+        lines.append("<b>🔥 Топ-5 самых дешёвых:</b>")
+        for i, o in enumerate(sorted(all_offers, key=lambda x: x.price)[:5], 1):
+            trend = history.get_price_trend(o)
+            last = history.get_last_price(o)
+            price_info = f"{o.price:.0f} ₽"
+            if last and last != o.price:
+                diff = o.price - last
+                sign = "+" if diff > 0 else ""
+                price_info += f" ({sign}{diff:.0f} ₽)"
+            lines.append(f"{i}. {trend} {o.store} — {price_info}")
+            lines.append(f"   <a href='{o.url}'>{o.product_name[:50]}</a>")
+        lines.append("")
+
+    # Ниже порога
     if below:
-        lines.append(f"🔥 <b>Ниже порога ({len(below)}):</b>")
+        lines.append(f"<b>💸 Ниже порога ({len(below)}):</b>")
         for o in sorted(below, key=lambda x: x.price)[:8]:
             lines.append(f"• {o.store} — {o.price:.0f} ₽ — <a href='{o.url}'>открыть</a>")
     else:
         lines.append("ℹ️ Выгодных предложений сейчас нет.")
+
+    lines.append("")
+    lines.append(f"<i>Детали: <a href='https://github.com/ArchiF1end/keenetic-monitor/actions'>GitHub Actions</a></i>")
+
     await notifier.send("\n".join(lines))
 
 
