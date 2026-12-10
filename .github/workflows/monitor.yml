@@ -34,7 +34,7 @@ jobs:
           HISTORY_FILE: "price_history.json"
           OUTPUT_FILE: "last_result.json"
           # Добавьте эти, если нужны для бота-триггера:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.MY_GITHUB_TOKEN }}
           GITHUB_OWNER: ArchiF1end
           GITHUB_REPO: keenetic-monitor
           GITHUB_WORKFLOW: monitor.yml
